@@ -60,6 +60,18 @@ GM's auth server uses bot detection that is unpredictable. On an `Access Denied`
 
 If automated authentication is consistently blocked for no explainable reason, use the [OnStar Auth Token Saver Firefox extension](https://github.com/metheos/onstar_firefox) to generate `microsoft_tokens.json` manually and place it in your `tokenLocation`. The library will use and refresh it for ~60 days.
 
+### Expired or invalid saved tokens
+
+> **HolyBitsLLC fork note:** upstream 2.17.0 disables browser fallback for an
+> unusable token cache. This fork keeps ADR-0156's rule that TOTP is a
+> first-class auth method: the saved cache is a fast path, and an unreadable,
+> wrong-account, expired, or IdP-rejected cache falls through to the patched
+> browser/OTP login. Only transient refresh errors propagate without launching
+> the browser.
+
+The library refreshes valid saved tokens first. An unusable cached file is kept
+on disk while the browser/OTP flow runs and is replaced when that flow succeeds.
+
 ## Sample
 
 Use a random version 4 uuid as a deviceId. Generator available [at this link](https://www.uuidgenerator.net/version4).
@@ -120,6 +132,10 @@ When `checkRequestStatus` is true, this is how long a request will make subseque
 
 For commands that return data like diagnostics or location, the data returned by the API is accessible via `result.response.data`
 
+Garage methods use JSON GET endpoints and retain `data.vehicles` or
+`data.vehicleDetails` response wrappers. See [Garage API migration](docs/GARAGE_API_MIGRATION.md)
+for the captured field comparison, normalization rules, and unavailable fields.
+
 ## Commands
 
 ### Action Command API Compatibility
@@ -157,15 +173,16 @@ onStar.getVehicleDetails([vin]);
 <details id="get-onstar-plan">
 <summary>Get OnStar Plan</summary>
 
-Returns OnStar subscription plan information including offers, active plans, orders, plan expiry info, and OnStar account status (status, owner account, shared flag).
+Returns `data.vehicleDetails.planInfo`, plus `make`, `model`, `year`, and
+`onstarInfo`. Fetches vehicle details first to obtain the requested VIN's
+`ownerAccount`, then sends it as the plans endpoint's `accountNumber`.
 
-**Note:** Plan detail fields (`planInfo`, `planExpiryInfo`, `activePlans`, `orders`, `offers`) are only populated for primary account holders. Shared accounts will receive `onstarInfo` with the active status but plan details will be empty or trigger partial errors that are handled gracefully.
-
-> **⚠️ Changes in v2.16.0:**
->
-> - **Fixed `offers` field names** — The `offers` sub-fields have been corrected to match the current API schema (`productCode`, `offerName`, `associatedOfferingCode`, `retailPrice`, `billingCadence`, `productRank`). The previous sub-fields (`offerId`, `expirationDate`, `category`) no longer exist in the API.
-> - **Partial error tolerance** — Previously, any GraphQL error in the response caused the method to throw. Now, if `vehicleDetails` data is present alongside errors (e.g. shared accounts where offers fail), the method returns the partial data with a warning instead of throwing.
-> - **New fields added** — `onstarInfo`, `activePlans`, and `orders` are now included in the response. These are additive and non-breaking.
+The replacement endpoint does not supply the old `offers`, `activePlans`,
+`orders`, or `planExpiryInfo` collections in the supplied capture; these are
+not synthesized. For the same vehicle, owner and shared (driver) accounts
+returned identical `planInfo` in testing. Missing account numbers, failed requests, and malformed responses
+reject rather than returning misleading empty plans. An actual `planInfo: []`
+response is preserved.
 
 ```javascript
 onStar.getOnstarPlan([vin]);
@@ -210,7 +227,13 @@ onStar.getWarrantyInfo([vin]);
 <details id="get-sxm-subscription-info">
 <summary>Get SXM Subscription Info</summary>
 
-Returns SiriusXM satellite radio subscription information including device ID, subscription status, channel account details, and deactivation info.
+**Deprecated / unsupported:** No replacement SiriusXM endpoint is known.
+This method remains callable for compatibility and resolves without
+authentication or a network request to
+`{ deprecated: true, deprecationWarning, data: { vehicleDetails: {
+sxmSubscriptionInfo: null } } }`. It logs the deprecation warning once per
+`RequestService` instance. `null` means the subscription information is
+unavailable; it does not mean that the vehicle has no SiriusXM subscription.
 
 ```javascript
 onStar.getSxmSubscriptionInfo([vin]);
@@ -396,14 +419,18 @@ onStar.unlockTrunk([options]);
 
 Returns current EV charging metrics and status information for electric vehicles.
 
+The shared EV `clientVersion` default is defined in [src/onStarAppConfig.json](src/onStarAppConfig.json).
+Update that setting and rebuild to change the default for all EV requests and the CLI prompts.
+Pass `options.clientVersion` to override it for an individual request.
+
 ```javascript
 onStar.getEVChargingMetrics([options]);
 ```
 
-| Option        | Default      | Valid Values             |
-| ------------- | ------------ | ------------------------ |
-| clientVersion | "8.5.0.8060" | Any version string       |
-| os            | "a"          | "a" (Android), "I" (iOS) |
+| Option        | Default        | Valid Values             |
+| ------------- | -------------- | ------------------------ |
+| clientVersion | Shared default | Any version string       |
+| os            | "a"            | "a" (Android), "I" (iOS) |
 
 </details>
 
@@ -416,10 +443,13 @@ Returns fresh EV charging metrics and status information for electric vehicles. 
 onStar.refreshEVChargingMetrics([options]);
 ```
 
-| Option        | Default      | Valid Values             |
-| ------------- | ------------ | ------------------------ |
-| clientVersion | "8.5.0.8060" | Any version string       |
-| os            | "a"          | "a" (Android), "I" (iOS) |
+| Option          | Default        | Valid Values             |
+| --------------- | -------------- | ------------------------ |
+| clientRequestId | auto-generated | Any UUID string          |
+| clientVersion   | Shared default | Any version string       |
+| os              | "a"            | "a" (Android), "I" (iOS) |
+
+The form body uses `refreshTrigger=pull_to_refresh` and includes `clientDeviceId` from the configured `deviceId`.
 
 </details>
 
@@ -437,7 +467,7 @@ onStar.setChargeLevelTarget(tcl, [options]);
 | tcl              | (required)     | 0-100 (percentage)       |
 | noMetricsRefresh | false          | true, false              |
 | clientRequestId  | auto-generated | Any UUID string          |
-| clientVersion    | "8.5.0.8060"   | Any version string       |
+| clientVersion    | Shared default | Any version string       |
 | os               | "a"            | "a" (Android), "I" (iOS) |
 
 </details>
@@ -455,7 +485,7 @@ onStar.stopCharging([options]);
 | ---------------- | -------------- | ------------------------ |
 | noMetricsRefresh | false          | true, false              |
 | clientRequestId  | auto-generated | Any UUID string          |
-| clientVersion    | "8.5.0.8060"   | Any version string       |
+| clientVersion    | Shared default | Any version string       |
 | os               | "a"            | "a" (Android), "I" (iOS) |
 
 </details>

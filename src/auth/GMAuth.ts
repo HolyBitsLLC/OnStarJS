@@ -17,7 +17,7 @@ import * as net from "net";
 
 // Strips a leading UTF-8 BOM before parsing, so cached token files that pick
 // one up (e.g. from being copied/restored via Windows tooling) still load
-// instead of failing JSON.parse and forcing an unnecessary full re-login.
+// instead of failing JSON.parse and rejecting usable tokens.
 // exported for unit testing
 export function readJSONFile<T>(filePath: string): T {
   const raw = fs.readFileSync(filePath, "utf-8");
@@ -3666,23 +3666,33 @@ export class GMAuth {
       try {
         storedTokens = readJSONFile<TokenSet>(this.MSTokenPath);
       } catch (err) {
-        console.log("Stored MS token was not parseable, getting new token");
-        return false;
+        // ADR-0156: OTP is a first-class auth method and the token cache is
+        // only an additional fast path. An unusable cache falls through to the
+        // patched browser/OTP login instead of disabling it.
+        console.warn(
+          "Stored MS tokens could not be read or parsed; starting browser sign-in.",
+        );
+        return await this.doFullAuthSequence();
       }
 
       // Decode the JWT payload
-      const decodedPayload = jwt.decode(storedTokens.access_token);
+      const decodedPayload =
+        typeof storedTokens?.access_token === "string"
+          ? jwt.decode(storedTokens.access_token)
+          : null;
       if (
         !decodedPayload ||
-        ((decodedPayload as any).name.toUpperCase() !==
-          this.config.username.toUpperCase() &&
-          (decodedPayload as any).email.toUpperCase() !==
-            this.config.username.toUpperCase())
+        typeof decodedPayload === "string" ||
+        ![decodedPayload.name, decodedPayload.email].some(
+          (identity) =>
+            typeof identity === "string" &&
+            identity.toUpperCase() === this.config.username.toUpperCase(),
+        )
       ) {
-        console.log(
-          "Stored MS token was for different user, getting new token",
+        console.warn(
+          "Stored MS token is invalid or belongs to a different user; starting browser sign-in.",
         );
-        return false;
+        return await this.doFullAuthSequence();
       }
 
       const now = Math.floor(Date.now() / 1000);
@@ -3711,7 +3721,7 @@ export class GMAuth {
 
         if (rtExpired) {
           console.warn(
-            "🔁 Reauth: refresh token expired by pre-check; skipping refresh",
+            "🔁 Reauth: refresh token expired by pre-check; starting browser sign-in",
           );
           if (this.debugMode) {
             console.log(
@@ -3721,8 +3731,7 @@ export class GMAuth {
               storedTokens.refresh_obtained_at ?? "n/a",
             );
           }
-          const newTokenSet = await this.doFullAuthSequence();
-          return newTokenSet;
+          return await this.doFullAuthSequence();
         }
 
         const client = await this.setupOpenIDClient();
@@ -3757,25 +3766,29 @@ export class GMAuth {
           // Persist
           fs.writeFileSync(this.MSTokenPath, JSON.stringify(tokenSet));
         } catch (e: any) {
-          // If the IdP says invalid_grant/expired, do a full re-auth
+          // ADR-0156: a refresh token the IdP will no longer exchange falls
+          // through to the patched browser/OTP login. Transient errors still
+          // propagate so an IdP/network outage does not trigger a login storm.
           const msg = e?.error_description || e?.message || String(e);
           const isInvalidGrant =
             e?.error === "invalid_grant" || /invalid_grant/i.test(msg);
           const isExpiredGrant = /AADB2C90080|expired/i.test(msg);
           if (isInvalidGrant || isExpiredGrant) {
             console.warn(
-              "🔁 Reauth: refresh rejected by IdP (invalid_grant/expired)",
+              "🔁 Reauth: refresh rejected by IdP (invalid_grant/expired); starting browser sign-in",
             );
             if (this.debugMode) {
               console.log("debug: provider error: %s", msg);
             }
-            const newTokenSet = await this.doFullAuthSequence();
-            return newTokenSet;
+            return await this.doFullAuthSequence();
           }
           throw e;
         }
       } else {
-        throw new Error("Token expired and no refresh token available.");
+        console.warn(
+          "MS access token has expired and no refresh token is available; starting browser sign-in.",
+        );
+        return await this.doFullAuthSequence();
       }
       return tokenSet;
     }
