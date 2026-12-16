@@ -62,9 +62,15 @@ If automated authentication is consistently blocked for no explainable reason, u
 
 ### Expired or invalid saved tokens
 
-The library still refreshes valid saved tokens, but it no longer falls back to automated browser sign-in when saved MS tokens are invalid, unreadable, for a different account, or cannot be refreshed because the refresh token is expired or rejected. It throws an error requesting manual token renewal instead, preventing repeated MFA attempts that can cause GM to block your account.
+> **HolyBitsLLC fork note:** upstream 2.17.0 disables browser fallback for an
+> unusable token cache. This fork keeps ADR-0156's rule that TOTP is a
+> first-class auth method: the saved cache is a fast path, and an unreadable,
+> wrong-account, expired, or IdP-rejected cache falls through to the patched
+> browser/OTP login. Only transient refresh errors propagate without launching
+> the browser.
 
-Generate a new `microsoft_tokens.json` with the [OnStar Auth Token Saver Firefox extension](https://github.com/metheos/onstar_firefox) and replace the file in your `tokenLocation`. Saved token files are kept on failure, so repeated requests or application restarts do not trigger browser sign-in. First-time authentication when no saved MS token file exists is unchanged.
+The library refreshes valid saved tokens first. An unusable cached file is kept
+on disk while the browser/OTP flow runs and is replaced when that flow succeeds.
 
 ## Sample
 

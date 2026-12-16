@@ -3660,17 +3660,19 @@ export class GMAuth {
   private async loadMSToken(): Promise<TokenSet | false> {
     // console.log("Loading existing MS tokens, if they exist.");
     let tokenSet: TokenSet;
-    const renewalInstructions =
-      "Automatic reauthentication is disabled to avoid GM account blocking. Renew microsoft_tokens.json manually using the Firefox extension (https://github.com/metheos/onstar_firefox) and save it in your tokenLocation.";
 
     if (fs.existsSync(this.MSTokenPath)) {
       let storedTokens = null;
       try {
         storedTokens = readJSONFile<TokenSet>(this.MSTokenPath);
       } catch (err) {
-        throw new Error(
-          `Stored MS tokens could not be read or parsed. ${renewalInstructions}`,
+        // ADR-0156: OTP is a first-class auth method and the token cache is
+        // only an additional fast path. An unusable cache falls through to the
+        // patched browser/OTP login instead of disabling it.
+        console.warn(
+          "Stored MS tokens could not be read or parsed; starting browser sign-in.",
         );
+        return await this.doFullAuthSequence();
       }
 
       // Decode the JWT payload
@@ -3687,9 +3689,10 @@ export class GMAuth {
             identity.toUpperCase() === this.config.username.toUpperCase(),
         )
       ) {
-        throw new Error(
-          `Stored MS token is invalid or belongs to a different user. ${renewalInstructions}`,
+        console.warn(
+          "Stored MS token is invalid or belongs to a different user; starting browser sign-in.",
         );
+        return await this.doFullAuthSequence();
       }
 
       const now = Math.floor(Date.now() / 1000);
@@ -3717,9 +3720,18 @@ export class GMAuth {
         })();
 
         if (rtExpired) {
-          throw new Error(
-            `MS refresh token has expired. ${renewalInstructions}`,
+          console.warn(
+            "🔁 Reauth: refresh token expired by pre-check; starting browser sign-in",
           );
+          if (this.debugMode) {
+            console.log(
+              "debug: now=%d, refresh_expires_at=%s, refresh_obtained_at=%s",
+              now,
+              storedTokens.refresh_expires_at ?? "n/a",
+              storedTokens.refresh_obtained_at ?? "n/a",
+            );
+          }
+          return await this.doFullAuthSequence();
         }
 
         const client = await this.setupOpenIDClient();
@@ -3754,22 +3766,29 @@ export class GMAuth {
           // Persist
           fs.writeFileSync(this.MSTokenPath, JSON.stringify(tokenSet));
         } catch (e: any) {
-          // Rejected refresh tokens must not trigger browser sign-in retries.
+          // ADR-0156: a refresh token the IdP will no longer exchange falls
+          // through to the patched browser/OTP login. Transient errors still
+          // propagate so an IdP/network outage does not trigger a login storm.
           const msg = e?.error_description || e?.message || String(e);
           const isInvalidGrant =
             e?.error === "invalid_grant" || /invalid_grant/i.test(msg);
           const isExpiredGrant = /AADB2C90080|expired/i.test(msg);
           if (isInvalidGrant || isExpiredGrant) {
-            throw new Error(
-              `MS refresh token was rejected by the authentication provider (invalid_grant/expired). ${renewalInstructions}`,
+            console.warn(
+              "🔁 Reauth: refresh rejected by IdP (invalid_grant/expired); starting browser sign-in",
             );
+            if (this.debugMode) {
+              console.log("debug: provider error: %s", msg);
+            }
+            return await this.doFullAuthSequence();
           }
           throw e;
         }
       } else {
-        throw new Error(
-          `MS access token has expired and no refresh token is available. ${renewalInstructions}`,
+        console.warn(
+          "MS access token has expired and no refresh token is available; starting browser sign-in.",
         );
+        return await this.doFullAuthSequence();
       }
       return tokenSet;
     }

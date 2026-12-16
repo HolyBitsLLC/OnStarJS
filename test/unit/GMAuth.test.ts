@@ -39,6 +39,7 @@ describe("GMAuth saved tokens", () => {
     setupClient = jest.fn().mockResolvedValue({ refresh });
     auth["setupOpenIDClient"] = setupClient;
     jest.spyOn(console, "error").mockImplementation(() => {});
+    jest.spyOn(console, "warn").mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -74,25 +75,12 @@ describe("GMAuth saved tokens", () => {
       }),
     ],
   ])(
-    "fails without browser sign-in for %s, including after restart",
+    "falls back to browser sign-in for %s (ADR-0156 OTP stays available)",
     async (_reason, savedTokens) => {
       jest.mocked(fs.readFileSync).mockReturnValue(savedTokens);
 
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-          auth = new GMAuth(config);
-          fullAuth = jest
-            .spyOn(auth, "doFullAuthSequence")
-            .mockResolvedValue(expiredTokens);
-          auth["internalCleanup"] = jest.fn().mockResolvedValue(undefined);
-          auth["setupOpenIDClient"] = setupClient;
-        }
-        await expect(auth.authenticate()).rejects.toThrow(
-          "Renew microsoft_tokens.json manually",
-        );
-        expect(fullAuth).not.toHaveBeenCalled();
-      }
-
+      await expect(auth["loadMSToken"]()).resolves.toEqual(expiredTokens);
+      expect(fullAuth).toHaveBeenCalledTimes(1);
       expect(setupClient).not.toHaveBeenCalled();
       expect(fs.writeFileSync).not.toHaveBeenCalled();
       expect(fs.unlinkSync).not.toHaveBeenCalled();
@@ -104,15 +92,13 @@ describe("GMAuth saved tokens", () => {
     new Error("invalid_grant"),
     new Error("AADB2C90080: grant has expired"),
   ])(
-    "fails without browser sign-in when refresh is rejected: %s",
+    "falls back to browser sign-in when refresh is rejected: %s",
     async (error) => {
       refresh.mockRejectedValue(error);
 
-      await expect(auth.authenticate()).rejects.toThrow(
-        "Renew microsoft_tokens.json manually",
-      );
+      await expect(auth["loadMSToken"]()).resolves.toEqual(expiredTokens);
       expect(refresh).toHaveBeenCalledTimes(1);
-      expect(fullAuth).not.toHaveBeenCalled();
+      expect(fullAuth).toHaveBeenCalledTimes(1);
       expect(fs.writeFileSync).not.toHaveBeenCalled();
       expect(fs.unlinkSync).not.toHaveBeenCalled();
     },
